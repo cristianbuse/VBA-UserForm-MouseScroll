@@ -68,7 +68,6 @@ Option Private Module
 
 'https://github.com/cristianbuse/VBA-UserForm-MouseScroll/issues/41
 #Const CompilerError35010 = False
-
 #If Mac Then 'Placeholders
     Public Function EnableMouseScroll(ByVal uForm As MSForms.UserForm _
                                     , Optional ByVal passScrollToParentAtMargins As Boolean = True _
@@ -78,6 +77,7 @@ Option Private Module
     Public Sub DisableMouseScroll(ByVal uForm As MSForms.UserForm): End Sub
     Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl): End Sub
     Public Sub ProcessMouseData(): End Sub
+    Public Function IsMovingFocusForScroll() As Boolean: End Function
 #Else
 
 Private Type POINTAPI
@@ -130,7 +130,7 @@ End Type
     Private Declare Function WindowFromPoint Lib "user32" (ByVal xPoint As Long, ByVal yPoint As Long) As Long
 #End If
 #If CompilerError35010 And x64 Then
-    Private Declare PtrSafe Function VirtualAlloc Lib "kernel32" (lpAddress As Any, ByVal dwSize As LongPtr, ByVal flAllocationType As Long, ByVal flProtect As Long) As LongPtr
+    Private Declare PtrSafe Function VirtualAlloc Lib "kernel32" (ByVal lpAddress As LongPtr, ByVal dwSize As LongPtr, ByVal flAllocationType As Long, ByVal flProtect As Long) As LongPtr
     Private Declare PtrSafe Function GetEnvironmentVariable Lib "kernel32" Alias "GetEnvironmentVariableA" (ByVal lpName As String, ByVal lpBuffer As String, ByVal nSize As Long) As Long
     Private Declare PtrSafe Function SetEnvironmentVariable Lib "kernel32" Alias "SetEnvironmentVariableA" (ByVal lpName As String, ByVal lpValue As String) As Long
 #End If
@@ -267,6 +267,17 @@ Private m_lastSO As SCROLL_OPTIONS
 Private m_hookOnFlag As Byte 'See HookMouseIfNeeded
 Private m_doingEvents As Boolean
 
+'Fractions of a line, carried over between wheel messages, for the controls
+'   that can only scroll by whole lines (ListBox, ComboBox, TextBox). Precision
+'   touchpads and smooth-scrolling wheels send many deltas below WHEEL_DELTA
+Private m_lineCarryY As Single
+Private m_lineCarryX As Single
+
+'True only while this module moves the focus as part of scrolling a control.
+'   MouseOverControl then cancels the container scrolls caused by that, but not
+'   the ones caused by the user (e.g. tabbing to a control that is out of view)
+Private m_isMovingFocus As Boolean
+
 '*******************************************************************************
 'Enables mouse wheel scroll for the specified UserForm
 '*******************************************************************************
@@ -300,6 +311,9 @@ End Sub
 Private Sub ResetLast()
     Set m_lastHoveredControl = Nothing
     Set m_lastCombo = Nothing
+    m_isLastComboOn = False
+    m_lineCarryY = 0
+    m_lineCarryX = 0
 End Sub
 
 '*******************************************************************************
@@ -309,17 +323,18 @@ End Sub
 '*******************************************************************************
 Private Sub HookMouseIfNeeded()
 #If x64 Then
-    Const ctrlASM As Long = &H894C&
     Const lateBindOffset As LongLong = 55
 #Else
-    Const ctrlASM As Long = &HD0FF&
     Const lateBindOffset As Long = 22
 #End If
+    Static ctrlASM As Long
+    Static ctrlASM2 As Long
     Static o As IUnknown
     Static vtbl(0 To 2) As LongPtr
     Static vtblptr As LongPtr
     Static hHookAddr As LongPtr
     Static aPtr As LongPtr
+    Static aPtr2 As LongPtr
     Static retAddr As LongPtr
     Static mProcObj As New MouseOverControl
     Static tID As Long
@@ -327,12 +342,19 @@ Private Sub HookMouseIfNeeded()
     Dim flagAddr As LongPtr
     Dim oPtrAddr As LongPtr
     Dim mPtr As LongPtr
-    Dim aPtr2 As LongPtr
     Dim needsASM As Boolean: needsASM = (aPtr = NullPtr)
     '
 #If Not CompilerError35010 Then
+    #If x64 Then
+        MouseProcEntryASM
+    #Else
+        MouseProcEntryASM 0, 0, 0
+    #End If
     mPtr = VBA.Int(AddressOf MouseProcEntryASM)
+    If Not needsASM Then needsASM = (VBA.Int(AddressOf MouseProcASM1) <> aPtr) _
+                                 Or (VBA.Int(AddressOf MouseProcASM2) <> aPtr2)
     If Not needsASM Then needsASM = (MemLongPtr(aPtr + 10) And &HFFFF&) <> ctrlASM
+    If Not needsASM Then needsASM = (MemLongPtr(aPtr2 + 10) And &HFFFF&) <> ctrlASM2
 #End If
     '
     If needsASM Then
@@ -340,11 +362,13 @@ Private Sub HookMouseIfNeeded()
         Const MEM_COMMIT As Long = &H1000
         Const PAGE_EXECUTE_READWRITE As Long = &H40
         Dim buff As String: buff = Space$(21)
-        Dim l As Long:      l = GetEnvironmentVariable("MouseScroll", buff, 20)
+        Dim vKey As String: vKey = "MouseScroll" & CStr(VarPtr(m_hookOnFlag))
+        Dim l As Long:      l = GetEnvironmentVariable(vKey, buff, 20)
         '
         If l = 0 Then
-            aPtr = VirtualAlloc(0, 160, MEM_COMMIT, PAGE_EXECUTE_READWRITE)
-            SetEnvironmentVariable "MouseScroll", CStr(aPtr)
+            aPtr = VirtualAlloc(NullPtr, 160, MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+            If aPtr = NullPtr Then Exit Sub
+            SetEnvironmentVariable vKey, CStr(aPtr)
         Else
             aPtr = CLngLng(Left$(buff, l))
         End If
@@ -358,7 +382,6 @@ Private Sub HookMouseIfNeeded()
         aPtr2 = VBA.Int(AddressOf MouseProcASM2)
 #End If
 #If x64 Then
-        MouseProcEntryASM
         MemLongPtr(aPtr) = &H8244C8948^        '48 89 4C 24 08       ;MOV QWORD PTR [RSP+08],RCX
         MemLongPtr(aPtr + 5) = &H1024548948^   '48 89 54 24 10       ;MOV QWORD PTR [RSP+10],RDX
         MemLongPtr(aPtr + 10) = &H182444894C^  '4C 89 44 24 18       ;MOV QWORD PTR [RSP+18],R8
@@ -381,8 +404,8 @@ Private Sub HookMouseIfNeeded()
         MemLongPtr(aPtr + 69) = &HB948&        '48 B9                ;MOV RCX,0...
         oPtrAddr = aPtr + 71
         MemLongPtr(aPtr + 79) = &HB848&        '48 B8                ;MOV RAX,0...
+        MemLongPtr(aPtr + 83) = &HE0FF000000000000^ 'FF E0           ;JMP RAX (write at aPtr + 89 without exceeding 91 boundary)
         MemLongPtr(aPtr + 81) = aPtr2
-        MemLongPtr(aPtr + 89) = &HE0FF&        'FF E0                ;JMP RAX
         '
         MemLongPtr(aPtr2) = &H824548B48^       '48 8B 54 24 08       ;MOV RDX,QWORD PTR [RSP+08]
         MemLongPtr(aPtr2 + 5) = &H1024448B4C^  '4C 8B 44 24 10       ;MOV R8,QWORD PTR [RSP+10]
@@ -396,7 +419,6 @@ Private Sub HookMouseIfNeeded()
         MemLongPtr(aPtr2 + 33) = &H5D&         '5D                   ;POP RBP
         retAddr = aPtr2 + 34
 #Else
-        MouseProcEntryASM 0, 0, 0
         MemLongPtr(aPtr) = &H68&               '68                   ;PUSH 0...
         hHookAddr = aPtr + 1
         MemLongPtr(aPtr + 5) = &HB8&           'B8                   ;MOV EAX,0...
@@ -408,8 +430,8 @@ Private Sub HookMouseIfNeeded()
         MemLongPtr(aPtr + 20) = &H374&         '74 03                ;JE ... ;Skip RET
         MemLongPtr(aPtr + 22) = &HCC2&         'C2 0C 00             ;RET 000C
         MemLongPtr(aPtr + 25) = &HB8&          'B8                   ;MOV EAX,0...
+        MemLongPtr(aPtr + 28) = &HE0FF0000     'FF E0                ;JMP EAX (write at aPtr + 30 without exceeding 33 boundary)
         MemLongPtr(aPtr + 26) = aPtr2
-        MemLongPtr(aPtr + 30) = &HE0FF&        'FF E0                ;JMP EAX
         '
         MemLongPtr(aPtr2) = &H1C6&             'C6 01 00             ;MOV BYTE PTR [ECX],00
         MemLongPtr(aPtr2 + 3) = &H2434FF       'FF 34 24             ;PUSH DWORD PTR [ESP] ;push return address
@@ -426,11 +448,14 @@ Private Sub HookMouseIfNeeded()
         MemLongPtr(oPtrAddr) = ObjPtr(mProcObj)
         MemLongPtr(uHookAddr) = GetProcAddress(GetModuleHandle("user32"), "UnhookWindowsHookEx")
         tID = GetCurrentThreadId()
-    End If
-    If vtblptr = NullPtr Then 'Set up state loss detection
+        '
+        ctrlASM = CLng(MemLongPtr(aPtr + 10) And &HFFFF&)
+        ctrlASM2 = CLng(MemLongPtr(aPtr2 + 10) And &HFFFF&)
         vtbl(0) = retAddr 'IUnknown::QueryInterface
         vtbl(1) = retAddr 'IUnknown::AddRef
         vtbl(2) = aPtr    'IUnknown::Release
+    End If
+    If vtblptr = NullPtr Then 'Set up state loss detection
         vtblptr = VarPtr(vtbl(0))
         MemLongPtr(VarPtr(o)) = VarPtr(vtblptr)
     End If
@@ -441,7 +466,14 @@ Private Sub HookMouseIfNeeded()
 #End If
     If m_hookOnFlag = 1 Then Exit Sub
     m_hookOnFlag = 1
-    MemLongPtr(hHookAddr) = SetWindowsHookEx(WH_MOUSE, mPtr, 0, tID)
+    '
+    Dim hHook As LongPtr: hHook = SetWindowsHookEx(WH_MOUSE, mPtr, 0, tID)
+    If hHook = NullPtr Then 'Retry on the next MouseMove instead of never again
+        m_hookOnFlag = 0
+        m_needsHooking = True
+        Exit Sub
+    End If
+    MemLongPtr(hHookAddr) = hHook
 End Sub
 #If x64 Then
 Private Sub MouseProcEntryASM(): End Sub 'Takes care of Break Mode by default
@@ -461,6 +493,7 @@ Private Sub UnHookMouse()
     Set m_options = Nothing
     Set m_lastHoveredControl = Nothing
     Set m_lastCombo = Nothing
+    m_isLastComboOn = False
     Debug.Print "Unhooked " & Now()
 End Sub
 
@@ -518,6 +551,9 @@ Private Sub RemoveForm(ByVal hWndForm As LongPtr)
         m_hWndAllForms.Remove keyValue
         m_controls.Remove keyValue
         m_options.Remove keyValue
+        'The cached ComboBox could be on the form that was just removed
+        Set m_lastCombo = Nothing
+        m_isLastComboOn = False
     End If
     If m_hWndAllForms.Count = 0 Then UnHookMouse
 End Sub
@@ -564,6 +600,10 @@ End Function
 'Called by MouseMove capable controls (MouseOverControl) stored in m_controls
 '*******************************************************************************
 Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl)
+    If Not moCtrl Is m_lastHoveredControl Then 'Carries belong to one control
+        m_lineCarryY = 0
+        m_lineCarryX = 0
+    End If
     Set m_lastHoveredControl = moCtrl
     On Error Resume Next
     m_lastSO = m_options(CStr(moCtrl.FormHandle))
@@ -575,20 +615,30 @@ Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl)
         m_needsHooking = True
     End If
     If m_needsHooking Then
+        m_needsHooking = False 'Reset first, HookMouseIfNeeded sets it on failure
         HookMouseIfNeeded
-        m_needsHooking = False
     End If
 End Sub
+
+'*******************************************************************************
+'Called by the Scroll events in MouseOverControl. Returns True while this module
+'   is moving the focus as part of scrolling a control (see m_isMovingFocus)
+'*******************************************************************************
+Public Function IsMovingFocusForScroll() As Boolean
+    IsMovingFocusForScroll = m_isMovingFocus
+End Function
 
 '*******************************************************************************
 'Keeps track of last combo box to avoid scrolling other controls while the combo
 '   is expanded
 '*******************************************************************************
 Private Sub UpdateLastCombo()
-    On Error Resume Next
-    Set m_lastCombo = m_lastHoveredControl.GetControl
-    On Error GoTo 0
-    If Not m_lastCombo Is Nothing Then
+    Dim ctrl As Object: Set ctrl = m_lastHoveredControl.GetControl
+    '
+    If TypeOf ctrl Is MSForms.ComboBox Then Set m_lastCombo = ctrl
+    If m_lastCombo Is Nothing Then
+        m_isLastComboOn = False
+    Else
         m_isLastComboOn = (m_lastCombo.TopIndex >= 0)
     End If
 End Sub
@@ -600,6 +650,7 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
                           , ByVal wParam As Long _
                           , ByRef lParam As MOUSEHOOKSTRUCTEX)
     If m_doingEvents Then Exit Sub
+    On Error GoTo Fail 'An error must not leave the hook disarmed for good
     '
     RemoveDestroyedForms
     If m_hWndAllForms.Count = 0 Then
@@ -627,6 +678,12 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
         '
         scrollAmount = GetScrollAmount(GetWheelDelta(lParam.mouseData))
         scrollAction = GetScrollAction(yWheel:=(wParam = WM_MOUSEWHEEL))
+        '
+        'Real H scroll direction fix - see issue #59
+        If wParam = WM_MOUSEHWHEEL Then
+            scrollAmount.lines = -scrollAmount.lines
+            scrollAmount.pages = -scrollAmount.pages
+        End If
         '
         If m_isLastComboOn Then
             m_lastSO = m_lastSO And Not soPassScrollToParentAtMargins
@@ -697,6 +754,7 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
     m_doingEvents = True 'Avoid other hook calls while other events are processed
     DoEvents
     m_doingEvents = False
+    m_isMovingFocus = False 'Our focus moves and their Scroll events are done
     '
     'Make sure VBE is not activated as this would make the forms lose focus
     Const VBELabel As String = "Microsoft Visual Basic for Applications*"
@@ -707,6 +765,12 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
     If Not m_needsActivation Then HookMouseIfNeeded
 Exit Sub
 DelayHookAsync:
+    m_isMovingFocus = False
+    m_needsHooking = True
+Exit Sub
+Fail:
+    m_doingEvents = False
+    m_isMovingFocus = False
     m_needsHooking = True
 End Sub
 
@@ -781,6 +845,22 @@ Private Function GetUserScrollLines() As Long
     '
     SystemParametersInfo SPI_GETWHEELSCROLLLINES, 0, result, 0
     GetUserScrollLines = result
+End Function
+
+'*******************************************************************************
+'Returns the whole number of lines to scroll for controls that can only scroll
+'   by whole lines or columns (ListBox, ComboBox, TextBox) and keeps the rest of
+'   the fraction in 'carry' for the next wheel message. High resolution wheels
+'   and precision touchpads send many deltas smaller than WHEEL_DELTA, which
+'   would otherwise round to zero lines and never scroll these controls at all,
+'   or would simply pass the scroll to the parent
+'*******************************************************************************
+Private Function TakeWholeLines(ByVal lines As Single _
+                              , ByRef carry As Single) As Long
+    If Sgn(lines) <> Sgn(carry) Then carry = 0 'Direction changed
+    carry = carry + lines
+    TakeWholeLines = Fix(carry)
+    carry = carry - TakeWholeLines
 End Function
 
 '*******************************************************************************
@@ -859,7 +939,15 @@ Private Sub ListScrollY(ByVal ctrl As Object _
     Dim lastTopIndex As Long: lastTopIndex = ctrl.TopIndex
     Dim newTopIndex As Long
     '
+    If ctrlType = ctCombo And lastTopIndex < 0 Then
+        'Not dropped down so it cannot scroll. Pass the unrounded amount to the
+        '   parent, so that scrolling it stays smooth on precision touchpads
+        Call ScrollY(ctrl.Parent, scrollAmount)
+        Exit Sub
+    End If
     If scrollAmount.lines <> 0 Then
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryY)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole line yet
         newTopIndex = lastTopIndex - scrollAmount.lines
     Else
         Dim linesPerPage As Long
@@ -906,6 +994,11 @@ Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
         ScrollY tbox.Parent, scrollAmount
         Exit Sub
     End If
+    If scrollAmount.lines <> 0 Then 'Can only scroll whole lines
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryY)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole line yet
+    End If
+    m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
     tbox.SetFocus
     '
     'Store current state
@@ -1100,7 +1193,12 @@ Private Sub ListScrollX(ByVal lbox As MSForms.Control _
     '
     Dim msgCount As Long
     '
+    If scrollAmount.lines <> 0 Then 'Can only scroll whole columns
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryX)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole column yet
+    End If
     msgCount = scrollAmount.lines + scrollAmount.pages * colsPerPage
+    m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
     lbox.SetFocus
     If msgCount > 0 Then
         'A single left key will considerably move the scroll bar

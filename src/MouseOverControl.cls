@@ -93,6 +93,13 @@ Attribute m_UserForm.VB_VarHelpID = -1
 Private m_control As Object 'Late-binded control/form
 Private m_hWndForm As LongPtr
 
+'WARNING: the machine-code thunk in MouseScroll calls MouseProc through this
+'   class's vtable at a fixed offset (&H68 on x64, &H34 on x86, i.e. slot 13).
+'   That matches the current layout: 3 IUnknown and 4 IDispatch slots, then the
+'   6 Public procedures, then MouseProc as the first non-Public procedure.
+'   Adding or removing Public members (procedures or variables), or adding any
+'   procedure above MouseProc, makes the thunk call the wrong method, which will
+'   most likely crash the host application
 'No need to call CallNextHookEx because the hook is already unninstalled by the
 '   time this method is called
 Friend Sub MouseProc(ByVal ncode As Long _
@@ -173,16 +180,21 @@ Private Sub m_ToggleButton_MouseMove(ByVal Button As Integer, ByVal Shift As Int
 Private Sub m_UserForm_MouseMove(ByVal Button As Integer, ByVal Shift As Integer, ByVal x As Single, ByVal y As Single):                                 SetHoveredControl Me: End Sub
 
 'Scroll Event for Containers. This cancels out any scroll that is triggered by a
-'   control getting the focus - especially TextBoxes on .SetFocus
+'   control getting the focus - especially TextBoxes on .SetFocus - but only
+'   while MouseScroll itself is moving the focus to scroll a control. Scrolls
+'   caused by the user (e.g. tabbing to a control that is out of view) are kept
 Private Sub m_UserForm_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    If Not IsMovingFocusForScroll() Then Exit Sub
     If ActionY = fmScrollActionFocusRequest Or ActionY = fmScrollActionControlRequest Then ActualDy = 0
     If ActionX = fmScrollActionFocusRequest Or ActionX = fmScrollActionControlRequest Then ActualDx = 0
 End Sub
 Private Sub m_Frame_Scroll(ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    If Not IsMovingFocusForScroll() Then Exit Sub
     If ActionY = fmScrollActionFocusRequest Or ActionY = fmScrollActionControlRequest Then ActualDy = 0
     If ActionX = fmScrollActionFocusRequest Or ActionX = fmScrollActionControlRequest Then ActualDx = 0
 End Sub
 Private Sub m_MultiPage_Scroll(ByVal Index As Long, ByVal ActionX As MSForms.fmScrollAction, ByVal ActionY As MSForms.fmScrollAction, ByVal RequestDx As Single, ByVal RequestDy As Single, ByVal ActualDx As MSForms.ReturnSingle, ByVal ActualDy As MSForms.ReturnSingle)
+    If Not IsMovingFocusForScroll() Then Exit Sub
     If ActionY = fmScrollActionFocusRequest Or ActionY = fmScrollActionControlRequest Then ActualDy = 0
     If ActionX = fmScrollActionFocusRequest Or ActionX = fmScrollActionControlRequest Then ActualDx = 0
 End Sub
