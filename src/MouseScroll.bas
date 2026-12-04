@@ -77,6 +77,7 @@ Option Private Module
     Public Sub DisableMouseScroll(ByVal uForm As MSForms.UserForm): End Sub
     Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl): End Sub
     Public Sub ProcessMouseData(): End Sub
+    Public Function IsMovingFocusForScroll() As Boolean: End Function
 #Else
 
 Private Type POINTAPI
@@ -266,6 +267,17 @@ Private m_lastSO As SCROLL_OPTIONS
 Private m_hookOnFlag As Byte 'See HookMouseIfNeeded
 Private m_doingEvents As Boolean
 
+'Fractions of a line, carried over between wheel messages, for the controls
+'   that can only scroll by whole lines (ListBox, ComboBox, TextBox). Precision
+'   touchpads and smooth-scrolling wheels send many deltas below WHEEL_DELTA
+Private m_lineCarryY As Single
+Private m_lineCarryX As Single
+
+'True only while this module moves the focus as part of scrolling a control.
+'   MouseOverControl then cancels the container scrolls caused by that, but not
+'   the ones caused by the user (e.g. tabbing to a control that is out of view)
+Private m_isMovingFocus As Boolean
+
 '*******************************************************************************
 'Enables mouse wheel scroll for the specified UserForm
 '*******************************************************************************
@@ -299,6 +311,9 @@ End Sub
 Private Sub ResetLast()
     Set m_lastHoveredControl = Nothing
     Set m_lastCombo = Nothing
+    m_isLastComboOn = False
+    m_lineCarryY = 0
+    m_lineCarryX = 0
 End Sub
 
 '*******************************************************************************
@@ -451,7 +466,14 @@ Private Sub HookMouseIfNeeded()
 #End If
     If m_hookOnFlag = 1 Then Exit Sub
     m_hookOnFlag = 1
-    MemLongPtr(hHookAddr) = SetWindowsHookEx(WH_MOUSE, mPtr, 0, tID)
+    '
+    Dim hHook As LongPtr: hHook = SetWindowsHookEx(WH_MOUSE, mPtr, 0, tID)
+    If hHook = NullPtr Then 'Retry on the next MouseMove instead of never again
+        m_hookOnFlag = 0
+        m_needsHooking = True
+        Exit Sub
+    End If
+    MemLongPtr(hHookAddr) = hHook
 End Sub
 #If x64 Then
 Private Sub MouseProcEntryASM(): End Sub 'Takes care of Break Mode by default
@@ -471,6 +493,7 @@ Private Sub UnHookMouse()
     Set m_options = Nothing
     Set m_lastHoveredControl = Nothing
     Set m_lastCombo = Nothing
+    m_isLastComboOn = False
     Debug.Print "Unhooked " & Now()
 End Sub
 
@@ -528,6 +551,9 @@ Private Sub RemoveForm(ByVal hWndForm As LongPtr)
         m_hWndAllForms.Remove keyValue
         m_controls.Remove keyValue
         m_options.Remove keyValue
+        'The cached ComboBox could be on the form that was just removed
+        Set m_lastCombo = Nothing
+        m_isLastComboOn = False
     End If
     If m_hWndAllForms.Count = 0 Then UnHookMouse
 End Sub
@@ -574,6 +600,10 @@ End Function
 'Called by MouseMove capable controls (MouseOverControl) stored in m_controls
 '*******************************************************************************
 Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl)
+    If Not moCtrl Is m_lastHoveredControl Then 'Carries belong to one control
+        m_lineCarryY = 0
+        m_lineCarryX = 0
+    End If
     Set m_lastHoveredControl = moCtrl
     On Error Resume Next
     m_lastSO = m_options(CStr(moCtrl.FormHandle))
@@ -585,20 +615,30 @@ Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl)
         m_needsHooking = True
     End If
     If m_needsHooking Then
+        m_needsHooking = False 'Reset first, HookMouseIfNeeded sets it on failure
         HookMouseIfNeeded
-        m_needsHooking = False
     End If
 End Sub
+
+'*******************************************************************************
+'Called by the Scroll events in MouseOverControl. Returns True while this module
+'   is moving the focus as part of scrolling a control (see m_isMovingFocus)
+'*******************************************************************************
+Public Function IsMovingFocusForScroll() As Boolean
+    IsMovingFocusForScroll = m_isMovingFocus
+End Function
 
 '*******************************************************************************
 'Keeps track of last combo box to avoid scrolling other controls while the combo
 '   is expanded
 '*******************************************************************************
 Private Sub UpdateLastCombo()
-    On Error Resume Next
-    Set m_lastCombo = m_lastHoveredControl.GetControl
-    On Error GoTo 0
-    If Not m_lastCombo Is Nothing Then
+    Dim ctrl As Object: Set ctrl = m_lastHoveredControl.GetControl
+    '
+    If TypeOf ctrl Is MSForms.ComboBox Then Set m_lastCombo = ctrl
+    If m_lastCombo Is Nothing Then
+        m_isLastComboOn = False
+    Else
         m_isLastComboOn = (m_lastCombo.TopIndex >= 0)
     End If
 End Sub
@@ -610,6 +650,7 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
                           , ByVal wParam As Long _
                           , ByRef lParam As MOUSEHOOKSTRUCTEX)
     If m_doingEvents Then Exit Sub
+    On Error GoTo Fail 'An error must not leave the hook disarmed for good
     '
     RemoveDestroyedForms
     If m_hWndAllForms.Count = 0 Then
@@ -713,6 +754,7 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
     m_doingEvents = True 'Avoid other hook calls while other events are processed
     DoEvents
     m_doingEvents = False
+    m_isMovingFocus = False 'Our focus moves and their Scroll events are done
     '
     'Make sure VBE is not activated as this would make the forms lose focus
     Const VBELabel As String = "Microsoft Visual Basic for Applications*"
@@ -723,6 +765,12 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
     If Not m_needsActivation Then HookMouseIfNeeded
 Exit Sub
 DelayHookAsync:
+    m_isMovingFocus = False
+    m_needsHooking = True
+Exit Sub
+Fail:
+    m_doingEvents = False
+    m_isMovingFocus = False
     m_needsHooking = True
 End Sub
 
@@ -797,6 +845,22 @@ Private Function GetUserScrollLines() As Long
     '
     SystemParametersInfo SPI_GETWHEELSCROLLLINES, 0, result, 0
     GetUserScrollLines = result
+End Function
+
+'*******************************************************************************
+'Returns the whole number of lines to scroll for controls that can only scroll
+'   by whole lines or columns (ListBox, ComboBox, TextBox) and keeps the rest of
+'   the fraction in 'carry' for the next wheel message. High resolution wheels
+'   and precision touchpads send many deltas smaller than WHEEL_DELTA, which
+'   would otherwise round to zero lines and never scroll these controls at all,
+'   or would simply pass the scroll to the parent
+'*******************************************************************************
+Private Function TakeWholeLines(ByVal lines As Single _
+                              , ByRef carry As Single) As Long
+    If Sgn(lines) <> Sgn(carry) Then carry = 0 'Direction changed
+    carry = carry + lines
+    TakeWholeLines = Fix(carry)
+    carry = carry - TakeWholeLines
 End Function
 
 '*******************************************************************************
@@ -875,7 +939,15 @@ Private Sub ListScrollY(ByVal ctrl As Object _
     Dim lastTopIndex As Long: lastTopIndex = ctrl.TopIndex
     Dim newTopIndex As Long
     '
+    If ctrlType = ctCombo And lastTopIndex < 0 Then
+        'Not dropped down so it cannot scroll. Pass the unrounded amount to the
+        '   parent, so that scrolling it stays smooth on precision touchpads
+        Call ScrollY(ctrl.Parent, scrollAmount)
+        Exit Sub
+    End If
     If scrollAmount.lines <> 0 Then
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryY)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole line yet
         newTopIndex = lastTopIndex - scrollAmount.lines
     Else
         Dim linesPerPage As Long
@@ -922,6 +994,11 @@ Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
         ScrollY tbox.Parent, scrollAmount
         Exit Sub
     End If
+    If scrollAmount.lines <> 0 Then 'Can only scroll whole lines
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryY)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole line yet
+    End If
+    m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
     tbox.SetFocus
     '
     'Store current state
@@ -1116,7 +1193,12 @@ Private Sub ListScrollX(ByVal lbox As MSForms.Control _
     '
     Dim msgCount As Long
     '
+    If scrollAmount.lines <> 0 Then 'Can only scroll whole columns
+        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryX)
+        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole column yet
+    End If
     msgCount = scrollAmount.lines + scrollAmount.pages * colsPerPage
+    m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
     lbox.SetFocus
     If msgCount > 0 Then
         'A single left key will considerably move the scroll bar
