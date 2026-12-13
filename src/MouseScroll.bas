@@ -72,7 +72,8 @@ Option Private Module
     Public Function EnableMouseScroll(ByVal uForm As MSForms.UserForm _
                                     , Optional ByVal passScrollToParentAtMargins As Boolean = True _
                                     , Optional ByVal useShiftForPerpendicularScroll As Boolean = True _
-                                    , Optional ByVal useCtrlToZoom As Boolean = True) As Boolean
+                                    , Optional ByVal useCtrlToZoom As Boolean = True _
+                                    , Optional ByVal useProgressiveScroll As Boolean = True) As Boolean
     End Function
     Public Sub DisableMouseScroll(ByVal uForm As MSForms.UserForm): End Sub
     Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl): End Sub
@@ -261,6 +262,7 @@ Private Enum SCROLL_OPTIONS
                                       ' scroll to the Parent Control/Form
     soUseShiftForPerpendicularScroll = 2
     soUseCtrlToZoom = 4
+    soUseProgressiveScroll = 8
 End Enum
 Private m_lastSO As SCROLL_OPTIONS
 
@@ -272,6 +274,13 @@ Private m_doingEvents As Boolean
 '   touchpads and smooth-scrolling wheels send many deltas below WHEEL_DELTA
 Private m_lineCarryY As Single
 Private m_lineCarryX As Single
+Private m_zoomCarry As Single
+
+'State for progressive scroll acceleration on consecutive rapid wheel ticks
+Private m_lastScrollTime As Double
+Private m_lastScrollAction As SCROLL_ACTION
+Private m_lastScrollDir As Integer
+Private m_scrollStreak As Long
 
 'True only while this module moves the focus as part of scrolling a control.
 '   MouseOverControl then cancels the container scrolls caused by that, but not
@@ -284,12 +293,14 @@ Private m_isMovingFocus As Boolean
 Public Function EnableMouseScroll(ByVal uForm As MSForms.UserForm _
                                 , Optional ByVal passScrollToParentAtMargins As Boolean = True _
                                 , Optional ByVal useShiftForPerpendicularScroll As Boolean = True _
-                                , Optional ByVal useCtrlToZoom As Boolean = True) As Boolean
+                                , Optional ByVal useCtrlToZoom As Boolean = True _
+                                , Optional ByVal useProgressiveScroll As Boolean = True) As Boolean
     If uForm Is Nothing Then Exit Function
     '
     AddForm uForm, passScrollToParentAtMargins _
                  , useShiftForPerpendicularScroll _
-                 , useCtrlToZoom
+                 , useCtrlToZoom _
+                 , useProgressiveScroll
     ResetLast
     EnableMouseScroll = True
     HookMouseIfNeeded
@@ -314,6 +325,9 @@ Private Sub ResetLast()
     m_isLastComboOn = False
     m_lineCarryY = 0
     m_lineCarryX = 0
+    m_zoomCarry = 0
+    m_scrollStreak = 0
+    m_lastScrollTime = 0
 End Sub
 
 '*******************************************************************************
@@ -505,7 +519,8 @@ End Sub
 Private Sub AddForm(ByVal uForm As MSForms.UserForm _
                   , ByVal passScrollAtMargins As Boolean _
                   , ByVal useShiftForPerpendicularScroll As Boolean _
-                  , ByVal useCtrlToZoom As Boolean)
+                  , ByVal useCtrlToZoom As Boolean _
+                  , ByVal useProgressiveScroll As Boolean)
     Dim hWndForm As LongPtr
     Dim keyValue As String
     Dim so As SCROLL_OPTIONS
@@ -523,6 +538,7 @@ Private Sub AddForm(ByVal uForm As MSForms.UserForm _
     If passScrollAtMargins Then so = so Or soPassScrollToParentAtMargins
     If useShiftForPerpendicularScroll Then so = so Or soUseShiftForPerpendicularScroll
     If useCtrlToZoom Then so = so Or soUseCtrlToZoom
+    If useProgressiveScroll Then so = so Or soUseProgressiveScroll
     m_options.Add so, keyValue
     '
     Dim subControls As Collection
@@ -603,6 +619,9 @@ Public Sub SetHoveredControl(ByVal moCtrl As MouseOverControl)
     If Not moCtrl Is m_lastHoveredControl Then 'Carries belong to one control
         m_lineCarryY = 0
         m_lineCarryX = 0
+        m_zoomCarry = 0
+        m_scrollStreak = 0
+        m_lastScrollTime = 0
     End If
     Set m_lastHoveredControl = moCtrl
     On Error Resume Next
@@ -673,10 +692,11 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
     End If
     '
     If wParam = WM_MOUSEWHEEL Or wParam = WM_MOUSEHWHEEL Then
+        Dim wheelDelta As Integer: wheelDelta = GetWheelDelta(lParam.mouseData)
         Dim scrollAmount As SCROLL_AMOUNT
         Dim scrollAction As SCROLL_ACTION
         '
-        scrollAmount = GetScrollAmount(GetWheelDelta(lParam.mouseData))
+        scrollAmount = GetScrollAmount(wheelDelta)
         scrollAction = GetScrollAction(yWheel:=(wParam = WM_MOUSEWHEEL))
         '
         'Real H scroll direction fix - see issue #59
@@ -685,18 +705,26 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
             scrollAmount.pages = -scrollAmount.pages
         End If
         '
+        If Not m_isLastComboOn Or scrollAction = saScrollY Then
+            Dim scrollMult As Single: scrollMult = GetScrollMultiplier(wheelDelta, scrollAction)
+            If scrollMult <> 1! Then
+                scrollAmount.lines = scrollAmount.lines * scrollMult
+                scrollAmount.pages = scrollAmount.pages * scrollMult
+            End If
+        End If
+        '
         If m_isLastComboOn Then
-            m_lastSO = m_lastSO And Not soPassScrollToParentAtMargins
-            Call ScrollY(m_lastCombo, scrollAmount)
+            If scrollAction = saScrollY Then
+                m_lastSO = m_lastSO And Not soPassScrollToParentAtMargins
+                Call ScrollY(m_lastCombo, scrollAmount)
+            End If
         Else
             Select Case scrollAction
             Case saScrollY
                 Call ScrollY(m_lastHoveredControl.GetControl, scrollAmount)
             Case saScrollX
-                If m_isLastComboOn Then GoTo DelayHookAsync
                 Call ScrollX(m_lastHoveredControl.GetControl, scrollAmount)
             Case saZoom
-                If m_isLastComboOn Then GoTo DelayHookAsync
                 Call Zoom(m_lastHoveredControl.GetControl, scrollAmount)
             End Select
         End If
@@ -838,6 +866,49 @@ Private Function GetScrollAmount(ByVal scrollValue As Integer) As SCROLL_AMOUNT
 End Function
 
 '*******************************************************************************
+'Returns a progressive speed multiplier for consecutive rapid notched wheel ticks
+'   in the same direction on the same control and axis. Precision touchpads and
+'   Zoom stay at 1x
+'*******************************************************************************
+Private Function GetScrollMultiplier(ByVal wheelDelta As Integer _
+                                   , ByVal scrollAction As SCROLL_ACTION) As Single
+    Const STREAK_WINDOW_SEC As Double = 0.18   'Only rapid continuous flicks accelerate
+    Const SECONDS_PER_DAY As Double = 86400#
+    Const DEAD_ZONE_TICKS As Long = 6          'Initial ticks kept at 1x for precision
+    Const STEP_GAIN As Single = 0.08!          'Gentle ramp per tick after dead zone
+    Const MAX_MULTIPLIER As Single = 2.5!
+    '
+    GetScrollMultiplier = 1!
+    If Not CBool(m_lastSO And soUseProgressiveScroll) Then Exit Function
+    If scrollAction = saZoom Or Math.Abs(CLng(wheelDelta)) < WHEEL_DELTA Then
+        m_scrollStreak = 0
+        Exit Function
+    End If
+    '
+    Dim nowSec As Double: nowSec = VBA.Timer
+    Dim dt As Double: dt = nowSec - m_lastScrollTime
+    If dt < 0 Then dt = dt + SECONDS_PER_DAY 'Midnight rollover
+    '
+    Dim dir As Integer: dir = Sgn(wheelDelta)
+    If m_scrollStreak > 0 And dt <= STREAK_WINDOW_SEC _
+       And scrollAction = m_lastScrollAction And dir = m_lastScrollDir Then
+        Dim maxStreak As Long: maxStreak = DEAD_ZONE_TICKS - VBA.Int(-(MAX_MULTIPLIER - 1!) / STEP_GAIN)
+        If m_scrollStreak < maxStreak Then m_scrollStreak = m_scrollStreak + 1
+    Else
+        m_scrollStreak = 1
+    End If
+    m_lastScrollTime = nowSec
+    m_lastScrollAction = scrollAction
+    m_lastScrollDir = dir
+    '
+    If m_scrollStreak > DEAD_ZONE_TICKS Then
+        Dim mult As Single: mult = 1! + (m_scrollStreak - DEAD_ZONE_TICKS) * STEP_GAIN
+        If mult > MAX_MULTIPLIER Then mult = MAX_MULTIPLIER
+        GetScrollMultiplier = mult
+    End If
+End Function
+
+'*******************************************************************************
 'Get the number of scroll lines (or page = -1) that are set in the system
 '*******************************************************************************
 Private Function GetUserScrollLines() As Long
@@ -877,6 +948,10 @@ Private Sub ScrollY(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
             Call ListScrollY(ctrl, scrollAmount, ctrlType)
         Case ctFrame, ctPage, ctMulti, ctForm
             If ctrlType = ctMulti Then
+                If ctrl.Pages.Count = 0 Then
+                    ScrollY ctrl.Parent, scrollAmount
+                    Exit Sub
+                End If
                 Set ctrl = ctrl.SelectedItem
                 ctrlType = ctPage
             End If
@@ -910,9 +985,9 @@ Private Sub ScrollY(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
                 If ctrlType = ctForm Then ctrl.Repaint
             End If
             '
-            If m_lastSO And soPassScrollToParentAtMargins Then
-                'If scroll hasn't changed pass scroll to parent control
-                If ctrl.ScrollTop = lastScrollTop And ctrlType <> ctForm Then
+            'If scroll hasn't changed pass scroll to parent when non-scrollable or at margin
+            If ctrl.ScrollTop = lastScrollTop And ctrlType <> ctForm Then
+                If maxScroll <= 0 Or CBool(m_lastSO And soPassScrollToParentAtMargins) Then
                     If ctrlType = ctPage Then Set ctrl = ctrl.Parent 'Multi
                     Call ScrollY(ctrl.Parent, scrollAmount)
                 End If
@@ -939,9 +1014,8 @@ Private Sub ListScrollY(ByVal ctrl As Object _
     Dim lastTopIndex As Long: lastTopIndex = ctrl.TopIndex
     Dim newTopIndex As Long
     '
-    If ctrlType = ctCombo And lastTopIndex < 0 Then
-        'Not dropped down so it cannot scroll. Pass the unrounded amount to the
-        '   parent, so that scrolling it stays smooth on precision touchpads
+    If Not ctrl.Enabled Or ctrl.ListCount = 0 Or (ctrlType = ctCombo And lastTopIndex < 0) Then
+        'Cannot scroll. Pass the unrounded amount to the parent for smooth scrolling
         Call ScrollY(ctrl.Parent, scrollAmount)
         Exit Sub
     End If
@@ -952,6 +1026,8 @@ Private Sub ListScrollY(ByVal ctrl As Object _
     Else
         Dim linesPerPage As Long
         '
+        scrollAmount.pages = TakeWholeLines(scrollAmount.pages, m_lineCarryY)
+        If scrollAmount.pages = 0 Then Exit Sub 'Not a whole page yet
         If ctrlType = ctCombo Then
             linesPerPage = ctrl.ListRows
         Else
@@ -978,9 +1054,20 @@ Private Sub ListScrollY(ByVal ctrl As Object _
     End If
     On Error GoTo 0
     '
-    If m_lastSO And soPassScrollToParentAtMargins Then
-        If ctrl.TopIndex = lastTopIndex Then
+    If ctrl.TopIndex = lastTopIndex Then
+        If CBool(m_lastSO And soPassScrollToParentAtMargins) Then
             Call ScrollY(ctrl.Parent, scrollAmount)
+        ElseIf ctrlType = ctList And lastTopIndex = 0 Then
+            If newTopIndex > 0 Or ctrl.ListCount = 1 Then
+                Call ScrollY(ctrl.Parent, scrollAmount)
+            Else
+                ctrl.TopIndex = 1
+                If ctrl.TopIndex = 0 Then
+                    Call ScrollY(ctrl.Parent, scrollAmount)
+                Else
+                    ctrl.TopIndex = 0
+                End If
+            End If
         End If
     End If
 End Sub
@@ -990,7 +1077,7 @@ End Sub
 '*******************************************************************************
 Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
                       , ByRef scrollAmount As SCROLL_AMOUNT)
-    If Not tbox.MultiLine Then
+    If Not tbox.Enabled Or Not tbox.MultiLine Or tbox.TextLength = 0 Then
         ScrollY tbox.Parent, scrollAmount
         Exit Sub
     End If
@@ -1130,6 +1217,10 @@ Private Sub ScrollX(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
             Call ListScrollX(ctrl, scrollAmount)
         Case ctFrame, ctPage, ctMulti, ctForm
             If ctrlType = ctMulti Then
+                If ctrl.Pages.Count = 0 Then
+                    ScrollX ctrl.Parent, scrollAmount
+                    Exit Sub
+                End If
                 Set ctrl = ctrl.SelectedItem
                 ctrlType = ctPage
             End If
@@ -1163,9 +1254,9 @@ Private Sub ScrollX(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
                 If ctrlType = ctForm Then ctrl.Repaint
             End If
             '
-            'If scroll hasn't changed pass scroll to parent control
-            If m_lastSO And soPassScrollToParentAtMargins Then
-                If ctrl.ScrollLeft = lastScrollLeft And ctrlType <> ctForm Then
+            'If scroll hasn't changed pass scroll to parent when non-scrollable or at margin
+            If ctrl.ScrollLeft = lastScrollLeft And ctrlType <> ctForm Then
+                If maxScroll <= 0 Or CBool(m_lastSO And soPassScrollToParentAtMargins) Then
                     If ctrlType = ctPage Then Set ctrl = ctrl.Parent 'Multi
                     ScrollX ctrl.Parent, scrollAmount
                 End If
@@ -1184,20 +1275,27 @@ End Sub
 '*******************************************************************************
 'Horizontally scroll a ListBox control
 '*******************************************************************************
-Private Sub ListScrollX(ByVal lbox As MSForms.Control _
+Private Sub ListScrollX(ByVal lbox As Object _
                       , ByRef scrollAmount As SCROLL_AMOUNT)
     Const WM_KEYDOWN As Long = &H100
     Const VK_LEFT = &H25
     Const VK_RIGHT = &H27
     Const colsPerPage As Long = 15
     '
+    If Not lbox.Enabled Or lbox.ListCount = 0 Or Not ListCanScrollX(lbox) Then
+        ScrollX lbox.Parent, scrollAmount
+        Exit Sub
+    End If
+    '
     Dim msgCount As Long
     '
     If scrollAmount.lines <> 0 Then 'Can only scroll whole columns
-        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryX)
-        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole column yet
+        msgCount = TakeWholeLines(scrollAmount.lines, m_lineCarryX)
+    Else
+        msgCount = TakeWholeLines(scrollAmount.pages * colsPerPage, m_lineCarryX)
     End If
-    msgCount = scrollAmount.lines + scrollAmount.pages * colsPerPage
+    If msgCount = 0 Then Exit Sub 'Not a whole column yet
+    '
     m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
     lbox.SetFocus
     If msgCount > 0 Then
@@ -1213,9 +1311,54 @@ Private Sub ListScrollX(ByVal lbox As MSForms.Control _
 End Sub
 
 '*******************************************************************************
+'Returns True if a ListBox's columns exceed its width (horizontal scrollbar)
+'*******************************************************************************
+Private Function ListCanScrollX(ByVal lbox As Object) As Boolean
+    Const DEFAULT_COL_WIDTH_PT As Single = 72! 'MSForms default column width (1 inch)
+    Const BORDER_3D_PT As Single = 4!          '3D SpecialEffect border (2 pt each side)
+    Const BORDER_SINGLE_PT As Single = 1.5!    'Flat single-line border (0.75 pt each side)
+    Dim colCount As Long: colCount = lbox.ColumnCount
+    If colCount = 0 Then Exit Function
+    If colCount < 0 Then
+        On Error Resume Next
+        colCount = UBound(lbox.List, 2) - LBound(lbox.List, 2) + 1
+        If Err.Number <> 0 Then colCount = 1: Err.Clear
+        On Error GoTo 0
+    End If
+    '
+    Dim cw As String: cw = lbox.ColumnWidths
+    Dim totalWidth As Single
+    If LenB(cw) = 0 Then
+        If colCount <= 1 Then Exit Function
+        totalWidth = colCount * DEFAULT_COL_WIDTH_PT
+    Else
+        Dim parts() As String: parts = Split(cw, ";")
+        Dim i As Long
+        For i = 0 To colCount - 1
+            Dim part As String
+            If i <= UBound(parts) Then part = Trim$(parts(i)) Else part = vbNullString
+            If LenB(part) > 0 Then
+                totalWidth = totalWidth + Val(Replace$(part, ",", "."))
+            Else
+                totalWidth = totalWidth + lbox.Width
+            End If
+        Next i
+    End If
+    '
+    Dim borderWidth As Single
+    If lbox.SpecialEffect <> fmSpecialEffectFlat Then
+        borderWidth = BORDER_3D_PT
+    ElseIf lbox.BorderStyle = fmBorderStyleSingle Then
+        borderWidth = BORDER_SINGLE_PT
+    End If
+    ListCanScrollX = (totalWidth > lbox.Width - borderWidth)
+End Function
+
+'*******************************************************************************
 'Zooms controls using mouse scroll
 '*******************************************************************************
-Private Sub Zoom(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
+Private Sub Zoom(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT _
+               , Optional ByVal zoomDelta As Long = 0)
     Const minZoom As Integer = 10
     Const maxZoom As Integer = 400
     Dim ctrlType As CONTROL_TYPE: ctrlType = GetControlType(ctrl)
@@ -1225,8 +1368,17 @@ Private Sub Zoom(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
             Exit Sub
         Case ctFrame, ctPage, ctMulti, ctForm
             If ctrlType = ctMulti Then
+                If ctrl.Pages.Count = 0 Then
+                    Zoom ctrl.Parent, scrollAmount, zoomDelta
+                    Exit Sub
+                End If
                 Set ctrl = ctrl.SelectedItem
                 ctrlType = ctPage
+            End If
+            '
+            If zoomDelta = 0 Then
+                zoomDelta = TakeWholeLines(scrollAmount.lines * 5 + scrollAmount.pages * 25, m_zoomCarry)
+                If zoomDelta = 0 Then Exit Sub
             End If
             '
             Dim lastZoom As Single
@@ -1235,7 +1387,7 @@ Private Sub Zoom(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
             lastZoom = ctrl.Zoom
             '
             'Compute the new zoom
-            newZoom = lastZoom + scrollAmount.lines * 5 + scrollAmount.pages * 25
+            newZoom = lastZoom + zoomDelta
             '
             'Clamp the new zoom value
             If newZoom > maxZoom Then newZoom = maxZoom
@@ -1251,7 +1403,7 @@ Private Sub Zoom(ByVal ctrl As Object, ByRef scrollAmount As SCROLL_AMOUNT)
             If m_lastSO And soPassScrollToParentAtMargins Then
                 If ctrl.Zoom = lastZoom And ctrlType <> ctForm Then
                     If ctrlType = ctPage Then Set ctrl = ctrl.Parent 'Multi
-                    Zoom ctrl.Parent, scrollAmount
+                    Zoom ctrl.Parent, scrollAmount, zoomDelta
                 End If
             End If
         Case Else
