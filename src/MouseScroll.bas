@@ -97,11 +97,13 @@ End Type
     Private Declare PtrSafe Function GetKeyState Lib "user32" (ByVal nVirtKey As Long) As Integer
     Private Declare PtrSafe Function GetWindowText Lib "user32" Alias "GetWindowTextA" (ByVal hwnd As LongPtr, ByVal lpString As String, ByVal cch As Long) As Long
     Private Declare PtrSafe Function GetWindowTextLength Lib "user32" Alias "GetWindowTextLengthA" (ByVal hwnd As LongPtr) As Long
+    Private Declare PtrSafe Function InvalidateRect Lib "user32" (ByVal hwnd As LongPtr, ByVal lpRect As LongPtr, ByVal bErase As Long) As Long
     Private Declare PtrSafe Function IsChild Lib "user32" (ByVal hWndParent As LongPtr, ByVal hwnd As LongPtr) As Long
     Private Declare PtrSafe Function IsWindow Lib "user32" (ByVal hwnd As LongPtr) As Long
     Private Declare PtrSafe Function IsWindowEnabled Lib "user32" (ByVal hwnd As LongPtr) As Long
     Private Declare PtrSafe Function IUnknown_GetWindow Lib "shlwapi" Alias "#172" (ByVal pIUnk As IUnknown, ByVal hwnd As LongPtr) As Long
     Private Declare PtrSafe Function PostMessage Lib "user32" Alias "PostMessageA" (ByVal hwnd As LongPtr, ByVal wMsg As Long, ByVal wParam As LongPtr, ByVal lParam As LongPtr) As Long
+    Private Declare PtrSafe Function SendMessage Lib "user32" Alias "SendMessageA" (ByVal hwnd As LongPtr, ByVal wMsg As Long, ByVal wParam As LongPtr, ByVal lParam As LongPtr) As LongPtr
     Private Declare PtrSafe Function SetWindowsHookEx Lib "user32" Alias "SetWindowsHookExA" (ByVal idHook As Long, ByVal lpfn As LongPtr, ByVal hmod As LongPtr, ByVal dwThreadId As Long) As LongPtr
     Private Declare PtrSafe Function ShowWindowAsync Lib "user32" (ByVal hwnd As LongPtr, ByVal nCmdShow As Long) As Long
     Private Declare PtrSafe Function SystemParametersInfo Lib "user32" Alias "SystemParametersInfoA" (ByVal uAction As Long, ByVal uParam As Long, ByRef lpvParam As Any, ByVal fuWinIni As Long) As Long
@@ -120,11 +122,13 @@ End Type
     Private Declare Function GetKeyState Lib "user32" (ByVal nVirtKey As Long) As Integer
     Private Declare Function GetWindowText Lib "user32" Alias "GetWindowTextA" (ByVal hwnd As Long, ByVal lpString As String, ByVal cch As Long) As Long
     Private Declare Function GetWindowTextLength Lib "user32" Alias "GetWindowTextLengthA" (ByVal hwnd As Long) As Long
+    Private Declare Function InvalidateRect Lib "user32" (ByVal hwnd As Long, ByVal lpRect As Long, ByVal bErase As Long) As Long
     Private Declare Function IsChild Lib "user32" (ByVal hWndParent As Long, ByVal hwnd As Long) As Long
     Private Declare Function IsWindow Lib "user32" (ByVal hwnd As Long) As Long
     Private Declare Function IsWindowEnabled Lib "user32" (ByVal hwnd As Long) As Long
     Private Declare Function IUnknown_GetWindow Lib "shlwapi" Alias "#172" (ByVal pIUnk As IUnknown, ByVal hwnd As Long) As Long
     Private Declare Function PostMessage Lib "user32" Alias "PostMessageA" (ByVal hwnd As Long, ByVal wMsg As Long, ByVal wParam As Long, ByVal lParam As Long) As Long
+    Private Declare Function SendMessage Lib "user32" Alias "SendMessageA" (ByVal hwnd As Long, ByVal wMsg As Long, ByVal wParam As Long, ByVal lParam As Long) As Long
     Private Declare Function SetWindowsHookEx Lib "user32" Alias "SetWindowsHookExA" (ByVal idHook As Long, ByVal lpfn As Long, ByVal hmod As Long, ByVal dwThreadId As Long) As Long
     Private Declare Function ShowWindowAsync Lib "user32" (ByVal hwnd As Long, ByVal nCmdShow As Long) As Long
     Private Declare Function SystemParametersInfo Lib "user32" Alias "SystemParametersInfoA" (ByVal uAction As Long, ByVal uParam As Long, ByRef lpvParam As Any, ByVal fuWinIni As Long) As Long
@@ -215,6 +219,34 @@ Private Type SCROLL_AMOUNT
     pages As Single
 End Type
 
+'Cached vertical layout metrics for TextBox
+Private Type TBOX_METRICS
+    tbPtr As LongPtr
+    containerHwnd As LongPtr
+    lineCount As Long
+    textLen As Long
+    tbHeight As Single
+    tbWidth As Single
+    fontName As String
+    fontSize As Single
+    fontWeight As Integer
+    fontItalic As Boolean
+    scrollBars As Long
+    wordWrap As Boolean
+    specialEffect As Long
+    borderStyle As Long
+    selectionMargin As Boolean
+    passwordChar As String
+    parentZoom As Long
+    minY As Long
+    linesPerPage As Long
+    hmPerLine As Single
+    topAdjust As Long
+    valid As Boolean
+End Type
+
+Private Const WM_SETREDRAW As Long = &HB
+
 'Window handles for all forms with scrolling enabled. Always instantiated
 Private m_hWndAllForms As New Collection
 
@@ -287,6 +319,9 @@ Private m_scrollStreak As Long
 '   the ones caused by the user (e.g. tabbing to a control that is out of view)
 Private m_isMovingFocus As Boolean
 
+Private m_tbCache As TBOX_METRICS
+Private m_lastF3Hwnd As LongPtr
+
 '*******************************************************************************
 'Enables mouse wheel scroll for the specified UserForm
 '*******************************************************************************
@@ -328,6 +363,8 @@ Private Sub ResetLast()
     m_zoomCarry = 0
     m_scrollStreak = 0
     m_lastScrollTime = 0
+    m_tbCache.valid = False
+    m_lastF3Hwnd = NullPtr
 End Sub
 
 '*******************************************************************************
@@ -567,9 +604,10 @@ Private Sub RemoveForm(ByVal hWndForm As LongPtr)
         m_hWndAllForms.Remove keyValue
         m_controls.Remove keyValue
         m_options.Remove keyValue
-        'The cached ComboBox could be on the form that was just removed
+        'The cached ComboBox/TextBox metrics could belong to the form being removed
         Set m_lastCombo = Nothing
         m_isLastComboOn = False
+        m_tbCache.valid = False
     End If
     If m_hWndAllForms.Count = 0 Then UnHookMouse
 End Sub
@@ -689,6 +727,7 @@ Public Sub ProcessMouseData(ByVal ncode As Long _
         If IsChild(fHWnd, pHWnd) = 0 Then GoTo DelayHookAsync
         className = Left$(className, GetClassName(pHWnd, className, Len(className)))
         If Not (className Like "F3 Server*") Then GoTo DelayHookAsync
+        m_lastF3Hwnd = pHWnd
     End If
     '
     If wParam = WM_MOUSEWHEEL Or wParam = WM_MOUSEHWHEEL Then
@@ -1073,7 +1112,7 @@ Private Sub ListScrollY(ByVal ctrl As Object _
 End Sub
 
 '*******************************************************************************
-'Vertically scroll a TextBox control
+'Vertically scroll a TextBox control (cached O(1) CurLine + WM_SETREDRAW)
 '*******************************************************************************
 Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
                       , ByRef scrollAmount As SCROLL_AMOUNT)
@@ -1081,11 +1120,27 @@ Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
         ScrollY tbox.Parent, scrollAmount
         Exit Sub
     End If
+    '
+    Dim origAmount As SCROLL_AMOUNT: origAmount = scrollAmount
+    Dim deltaLines As Long
     If scrollAmount.lines <> 0 Then 'Can only scroll whole lines
-        scrollAmount.lines = TakeWholeLines(scrollAmount.lines, m_lineCarryY)
-        If scrollAmount.lines = 0 Then Exit Sub 'Not a whole line yet
+        deltaLines = -TakeWholeLines(scrollAmount.lines, m_lineCarryY)
+        If deltaLines = 0 Then Exit Sub 'Not a whole line yet
     End If
+    '
+    Dim hF3 As LongPtr
+    If GetControlType(tbox.Parent) = ctForm Then
+        hF3 = m_lastF3Hwnd
+    Else
+        hF3 = GetFormHandle(tbox.Parent)
+    End If
+    Dim passToParent As Boolean
+    Dim needParentPass As Boolean
+    '
     m_isMovingFocus = True 'Let MouseOverControl cancel the resulting scrolls
+    If hF3 <> NullPtr Then SendMessage hF3, WM_SETREDRAW, NullPtr, NullPtr
+    On Error GoTo Cleanup
+    '
     tbox.SetFocus
     '
     'Store current state
@@ -1094,111 +1149,246 @@ Private Sub TBoxScrollY(ByVal tbox As MSForms.TextBox _
     Dim startY As Long:          startY = tbox.CurY
     Dim startLine As Long:       startLine = tbox.CurLine
     '
-    'Determine line characteristics
+    'Determine line characteristics once per TextBox layout/font/zoom/content state
+    Dim wasCached As Boolean: wasCached = IsTBoxMetricsCached(tbox, hF3)
+    If Not wasCached Then MeasureTBoxMetrics tbox, hF3
+    '
+    If m_tbCache.linesPerPage <= 0 Or m_tbCache.linesPerPage >= tbox.LineCount Or m_tbCache.hmPerLine <= 0 Then
+        If Not wasCached Then
+            tbox.SelStart = selectionStart
+            tbox.SelLength = selectionLength
+        End If
+        passToParent = True
+        GoTo Cleanup
+    End If
+    '
+    Dim adjY As Long: adjY = UnwrapTBoxCoord(startY, m_tbCache.topAdjust)
+    Dim rawTop As Single: rawTop = startLine - (adjY - m_tbCache.minY) / m_tbCache.hmPerLine
+    Dim maxTop As Long: maxTop = tbox.LineCount - m_tbCache.linesPerPage
+    '
+    'Self-heal if cached metrics drifted (e.g. form moved to monitor with different DPI)
+    If wasCached And (rawTop < -1! Or rawTop > maxTop + 1!) Then
+        MeasureTBoxMetrics tbox, hF3
+        wasCached = False
+        If m_tbCache.linesPerPage <= 0 Or m_tbCache.linesPerPage >= tbox.LineCount Or m_tbCache.hmPerLine <= 0 Then
+            tbox.SelStart = selectionStart
+            tbox.SelLength = selectionLength
+            passToParent = True
+            GoTo Cleanup
+        End If
+        adjY = UnwrapTBoxCoord(startY, m_tbCache.topAdjust)
+        rawTop = startLine - (adjY - m_tbCache.minY) / m_tbCache.hmPerLine
+        maxTop = tbox.LineCount - m_tbCache.linesPerPage
+    End If
+    '
+    Dim topLine As Long: topLine = CLng(rawTop)
+    If topLine < 0 Then topLine = 0
+    If topLine > maxTop Then topLine = maxTop
+    '
+    If scrollAmount.lines = 0 Then
+        deltaLines = -TakeWholeLines(scrollAmount.pages * m_tbCache.linesPerPage, m_lineCarryY)
+        If deltaLines = 0 Then
+            If Not wasCached Then
+                tbox.CurLine = topLine
+                tbox.Visible = False
+                tbox.SelStart = selectionStart
+                tbox.SelLength = selectionLength
+                tbox.Visible = True
+                tbox.SetFocus
+            End If
+            GoTo Cleanup
+        End If
+    End If
+    '
+    Dim newTop As Long: newTop = topLine + deltaLines
+    If newTop < 0 Then newTop = 0
+    If newTop > maxTop Then newTop = maxTop
+    '
+    If newTop = topLine Then
+        'Already at top or bottom margin; avoid Visible toggle unless metrics just probed
+        If Not wasCached Then
+            tbox.CurLine = topLine
+            tbox.Visible = False
+            tbox.SelStart = selectionStart
+            tbox.SelLength = selectionLength
+            tbox.Visible = True
+            tbox.SetFocus
+        End If
+        needParentPass = CBool(m_lastSO And soPassScrollToParentAtMargins)
+        GoTo Cleanup
+    End If
+    '
+    If Not wasCached Then
+        'MeasureTBoxMetrics left viewport at bottom; setting CurLine jumps directly to newTop at top
+        tbox.CurLine = newTop
+    ElseIf newTop < topLine Then
+        'Scrolling up: CurLine places newTop at the top edge of the viewport
+        tbox.CurLine = newTop
+    Else
+        'Scrolling down: CurLine places the bottom visible line at the bottom edge -> top = newTop
+        tbox.CurLine = newTop + m_tbCache.linesPerPage - 1
+    End If
+    '
+    'Restore Selection. Must hide textBox first to lock scroll (hidden by WM_SETREDRAW)
+    tbox.Visible = False
+    tbox.SelStart = selectionStart
+    tbox.SelLength = selectionLength
+    tbox.Visible = True
+    tbox.SetFocus
+    '
+    'If viewport did not move despite newTop <> topLine, cache drifted (e.g. same-length
+    '   edit toggled horizontal scrollbar visibility); invalidate so next tick re-measures
+    If tbox.CurY = startY Then
+        m_tbCache.valid = False
+        needParentPass = CBool(m_lastSO And soPassScrollToParentAtMargins)
+    End If
+    '
+Cleanup:
+    On Error GoTo 0
+    If hF3 <> NullPtr Then
+        SendMessage hF3, WM_SETREDRAW, 1, NullPtr
+        InvalidateRect hF3, NullPtr, 0
+    End If
+    If passToParent Or needParentPass Then ScrollY tbox.Parent, origAmount
+End Sub
+
+'*******************************************************************************
+'Returns the compounded Zoom percentage across all ancestor containers
+'*******************************************************************************
+Private Function GetTBoxTotalZoom(ByVal tbox As MSForms.TextBox) As Long
+    Dim p As Object: Set p = tbox.Parent
+    Dim z As Long: z = 100
+    '
+    On Error Resume Next
+    Do While Not p Is Nothing
+        Dim pz As Long: pz = 0
+        pz = p.Zoom
+        If pz > 0 Then z = (z * pz) \ 100
+        Dim nextP As Object: Set nextP = Nothing
+        Set nextP = p.Parent
+        Set p = nextP
+    Loop
+    On Error GoTo 0
+    GetTBoxTotalZoom = z
+End Function
+
+'*******************************************************************************
+'Returns True if cached vertical metrics still match the given TextBox state
+'*******************************************************************************
+Private Function IsTBoxMetricsCached(ByVal tbox As MSForms.TextBox _
+                                   , ByVal hF3 As LongPtr) As Boolean
+    With m_tbCache
+        If Not .valid Then Exit Function
+        If .tbPtr <> ObjPtr(tbox) Or .containerHwnd <> hF3 Then Exit Function
+        If .lineCount <> tbox.LineCount Or .textLen <> tbox.TextLength Then Exit Function
+        If .tbHeight <> tbox.Height Or .tbWidth <> tbox.Width Then Exit Function
+        If .scrollBars <> tbox.ScrollBars Or .wordWrap <> tbox.WordWrap Then Exit Function
+        If .specialEffect <> tbox.SpecialEffect Or .borderStyle <> tbox.BorderStyle Then Exit Function
+        If .selectionMargin <> tbox.SelectionMargin Or .passwordChar <> tbox.PasswordChar Then Exit Function
+        If .parentZoom <> GetTBoxTotalZoom(tbox) Then Exit Function
+        With tbox.Font
+            If m_tbCache.fontSize <> .Size Or m_tbCache.fontWeight <> .Weight _
+               Or m_tbCache.fontItalic <> .Italic Or m_tbCache.fontName <> .Name Then Exit Function
+        End With
+    End With
+    IsTBoxMetricsCached = True
+End Function
+
+'*******************************************************************************
+'Measures TextBox vertical line metrics once (caller keeps WM_SETREDRAW = 0)
+'*******************************************************************************
+Private Sub MeasureTBoxMetrics(ByVal tbox As MSForms.TextBox _
+                             , ByVal hF3 As LongPtr)
+    Dim lc As Long: lc = tbox.LineCount
+    Dim pZoom As Long: pZoom = GetTBoxTotalZoom(tbox)
+    Dim fName As String: fName = tbox.Font.Name
+    Dim fSize As Single: fSize = tbox.Font.Size
+    Dim fWeight As Integer: fWeight = tbox.Font.Weight
+    Dim fItalic As Boolean: fItalic = tbox.Font.Italic
+    Dim minY As Long, linesPerPage As Long
+    Dim hmPerLine As Single, topAdjust As Long
+    '
     With tbox
         .CurLine = 0
         .CurY = 0
-        Dim minY As Long:  minY = .CurY
+        minY = .CurY
         Dim currY As Long: currY = minY
-        Dim lastY As Long
-        Dim i As Long
+        Dim lastY As Long, i As Long
         '
-        For i = 1 To .LineCount - 1
+        For i = 1 To lc - 1
             lastY = currY
             .CurLine = i
             currY = .CurY
             If currY = lastY Then Exit For
         Next i
-        Dim linesPerPage As Long: linesPerPage = i - 1
+        If i < lc Then linesPerPage = i Else linesPerPage = lc
         '
-        If (linesPerPage = 0) Or (linesPerPage = .LineCount - 1) Then
-            tbox.SelStart = selectionStart
-            tbox.SelLength = selectionLength
-            ScrollY tbox.Parent, scrollAmount
-            Exit Sub
+        If linesPerPage > 0 And linesPerPage < lc Then
+            .CurLine = lc - 1
+            Dim lastSelStart As Long: lastSelStart = .SelStart
+            .CurLine = 0
+            .Visible = False
+            .SelStart = lastSelStart
+            .SelLength = 0
+            .Visible = True
+            .SetFocus
+            '
+            Dim bottomY As Long: bottomY = .CurY
+            .CurLine = lc - 1
+            .Visible = False
+            .SelStart = 0
+            .SelLength = 0
+            .Visible = True
+            .SetFocus
+            '
+            If bottomY > minY Then
+                hmPerLine = (bottomY - minY) / (lc - 1)
+            Else
+                hmPerLine = (minY - .CurY) / (lc - linesPerPage)
+                minY = VBA.Int(bottomY - hmPerLine * (lc - 1))
+            End If
+            If hmPerLine > 0 Then
+                topAdjust = .CurY - minY + (lc - linesPerPage) * hmPerLine
+                If Abs(topAdjust) <= 2 Then topAdjust = 0 'Rounding error
+            End If
         End If
-        '
-        .CurLine = .LineCount - 1
-        Dim lastSelStart As Long: lastSelStart = .SelStart
-        .CurLine = 0
-        .Visible = False
-        .SelStart = lastSelStart
-        .SelLength = 0
-        .Visible = True
-        .SetFocus
-        '
-        Dim bottomY As Long: bottomY = .CurY
-        Dim hmPerLine As Single
-        Dim topAdjust As Long
-        '
-        .CurLine = .LineCount - 1
-        .Visible = False
-        .SelStart = 0
-        .SelLength = 0
-        .Visible = True
-        .SetFocus
-        '
-        If bottomY > minY Then
-            hmPerLine = (bottomY - minY) / (.LineCount - 1)
-        Else
-            hmPerLine = (minY - .CurY) / (.LineCount - linesPerPage - 1)
-            minY = VBA.Int(bottomY - hmPerLine * (.LineCount - 1))
-        End If
-        If hmPerLine = 0 Then Exit Sub
-        '
-        topAdjust = .CurY - minY + (.LineCount - linesPerPage - 1) * hmPerLine
-        If Abs(topAdjust) = 1 Then topAdjust = 0 'Rounding error
     End With
-    If startY > tbox.LineCount * hmPerLine Then startY = startY - topAdjust
     '
-    'Lines to scroll up/down
-    Dim deltaLines As Long
-    If scrollAmount.lines <> 0 Then
-        deltaLines = -scrollAmount.lines
-    Else
-        deltaLines = -scrollAmount.pages * VBA.Int(linesPerPage)
-    End If
-    '
-    'Adjust for 1 line scroll here
-    'deltaLines = Sgn(deltaLines)
-    '
-    Dim topLine As Long: topLine = startLine - (startY - minY) / hmPerLine
-    Dim newline As Long: newline = topLine + deltaLines
-    '
-    'Clamp the new scroll line
-    If newline < 0 Then
-        newline = 0
-    ElseIf newline >= tbox.LineCount Then
-        newline = tbox.LineCount - 1
-    End If
-    tbox.CurLine = newline
-    '
-    'Restore Selection. Must hide (or disable) textBox first, to lock scroll
-    tbox.Visible = False
-    tbox.SelStart = selectionStart
-    tbox.SelLength = selectionLength
-    tbox.Visible = True
-    If Abs(startLine - newline - linesPerPage) < 2 Then GetParent(tbox).Repaint
-    tbox.SetFocus
-    '
-    If m_lastSO And soPassScrollToParentAtMargins Then
-        currY = tbox.CurY
-        If currY > tbox.LineCount * hmPerLine Then currY = currY - topAdjust
-        If Abs(currY - startY) < 2 Then ScrollY tbox.Parent, scrollAmount
-    End If
+    With m_tbCache
+        .tbPtr = ObjPtr(tbox)
+        .containerHwnd = hF3
+        .lineCount = lc
+        .textLen = tbox.TextLength
+        .tbHeight = tbox.Height
+        .tbWidth = tbox.Width
+        .fontName = fName
+        .fontSize = fSize
+        .fontWeight = fWeight
+        .fontItalic = fItalic
+        .scrollBars = tbox.ScrollBars
+        .wordWrap = tbox.WordWrap
+        .specialEffect = tbox.SpecialEffect
+        .borderStyle = tbox.BorderStyle
+        .selectionMargin = tbox.SelectionMargin
+        .passwordChar = tbox.PasswordChar
+        .parentZoom = pZoom
+        .minY = minY
+        .linesPerPage = linesPerPage
+        .hmPerLine = hmPerLine
+        .topAdjust = topAdjust
+        .valid = True
+    End With
 End Sub
-Private Function GetParent(ByVal tbox As MSForms.TextBox) As Object
-    Dim p As Object: Set p = tbox.Parent
-    Dim o As Object
-    '
-    On Error Resume Next
-    Do
-        Set o = Nothing
-        Set o = p.Parent
-        If Not o Is Nothing Then Set p = o
-    Loop Until o Is Nothing
-    On Error GoTo 0
-    Set GetParent = p
+
+'*******************************************************************************
+'Unwraps FM20's 16-bit unsigned pixel-to-himetric coordinate wraparound
+'*******************************************************************************
+Private Function UnwrapTBoxCoord(ByVal v As Long, ByVal wrapMod As Long) As Long
+    If wrapMod > 0 And v > wrapMod \ 2 Then
+        UnwrapTBoxCoord = v - wrapMod
+    Else
+        UnwrapTBoxCoord = v
+    End If
 End Function
 
 '*******************************************************************************
